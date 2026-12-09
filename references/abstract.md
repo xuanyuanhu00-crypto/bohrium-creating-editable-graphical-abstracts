@@ -1,0 +1,59 @@
+# Graphical abstract workbench
+
+## Runtime and outputs
+
+The single-page compiler requires Python 3.9+ and uses the standard library. Use installed Inkscape 1.x, `rsvg-convert` 2.x, or CairoSVG 2.7+ for SVG-to-PNG/PDF rendering. CairoSVG also needs system Cairo. Poppler can inspect PDF page size and fonts and produce a separate visual preview. Select an installed typeface with all required glyphs and test the actual export at the intended publication size.
+
+```sh
+python3 /skills/weekly-skill/scripts/abstract.py /app/work/abstract.json --svg /app/output/abstract.svg --audit /app/output/content-map.json
+python3 /skills/weekly-skill/scripts/figure_io.py export /app/output/abstract.svg --png /app/output/abstract.png --pdf /app/output/abstract.pdf --dpi 300 --audit /app/output/export-check.json
+python3 /skills/weekly-skill/scripts/figure_io.py diff /app/work/original.svg /app/output/abstract.svg --audit /app/output/edit-record.json
+```
+
+Set `title`, `width`, `height`, `width_mm`, optional `subtitle`, `font`, and `columns` in the root spec. The reading order is row-major. `sections` contains one entry per role (`question`, `method`, `result`, `conclusion`) in that order, each with `id`, `role`, `title`, `evidence` and `blocks`. For an unavailable role use `missing_roles` with the reason, then preserve that reason in the case result. Choose `columns: 1`, `2`, `3` or `4` and canvas dimensions that give each section the width it needs. Record an explicit canvas size whenever it matters. The compiler fails on estimated text overflow; use shorter supported labels, split long text appropriately, or select a larger permitted layout. Independently inspect actual text after rendering because width estimates vary by font.
+
+Each block has a stable `id`, `kind` and `evidence`. Supported kinds are:
+
+- `text`: `text` and optional `size` in user units.
+- `sequence`: ordered `steps` with individual `id`, `label` and `evidence`. The connectors imply method order. Use the nested SVG option for mechanism or topology.
+- `bars`: `source`, `key_column`, `value_column`, `unit`, `rows`, and optional `unit_column`, `header_row` and `value_format`. `source` is a CSV or TSV path relative to the spec. `rows` gives the ordered source `key` and display `label` for each value, with individual evidence. Numeric values are read from existing source records. All selected records must share the declared unit when a unit column is used. Bar lengths share one linear baseline, including negative values, and exact source row and fields appear in the content map. Complex uncertainty, non-linear axes and matrix visualizations need a purpose-built scientific plot with equivalent source mapping.
+- `svg`: `source`, `height`, and source evidence for a local editable scientific SVG vector block. Give it a positive `viewBox`. Named objects are namespaced within the block and local references are rewritten. Use compatible self-contained geometry and live text with inline attributes. External links, stylesheets and imported scripts are rejected. Compose other diagrams directly if their original assets cannot be safely embedded while retaining their semantics or editability.
+
+The evidence object maps IDs to `source`, `locator`, `statement` and optional `version` or `sha256`. Relative paths resolve from the spec. A source hash establishes a file version; a row or panel locator and actual source review establish what the evidence supports. Use the `content-map.json` to audit visible claims, table-derived values and inline SVGs. A nested SVG block retains its own scientific labels and may carry its own finer-grained evidence map when the case calls for it.
+
+## Minimal synthetic example
+
+This invented example is an interface test. Save the note as `study.txt` and the table as `measurements.csv`, adjacent to the example JSON.
+
+```text
+Question: compare the fictional reference and revised measurements under the same test condition.
+Method: prepare both samples and record the instrument values with the same scale.
+Result: the two values are in measurements.csv.
+Conclusion: under this fictional test, the revised sample had the larger measured value.
+```
+
+```csv
+sample,response,unit
+reference,12,mV
+revised,18,mV
+```
+
+```json
+{
+  "title":"A paired instrument comparison", "subtitle":"Synthetic example", "width":1120, "height":660, "width_mm":185,
+  "evidence": {
+    "q":{"source":"study.txt","locator":"line 1","statement":"Compare the two samples under the same condition."},
+    "m":{"source":"study.txt","locator":"line 2","statement":"Prepare both samples and record on the same scale."},
+    "r":{"source":"measurements.csv","locator":"rows 2–3, response and unit","statement":"The readings are 12 and 18 mV."},
+    "c":{"source":"study.txt","locator":"line 4","statement":"The revised sample had the larger measured value under this condition."}
+  },
+  "sections":[
+    {"id":"question","role":"question","title":"Compare two samples","evidence":["q"],"blocks":[{"id":"comparison","kind":"text","text":"How does the revised sample compare with the reference under the same condition?","evidence":["q"]}]},
+    {"id":"method","role":"method","title":"Measure on a common scale","evidence":["m"],"blocks":[{"id":"method-flow","kind":"sequence","evidence":["m"],"steps":[{"id":"prepare","label":"Prepare samples","evidence":["m"]},{"id":"measure","label":"Record response","evidence":["m"]}]}]},
+    {"id":"result","role":"result","title":"Measured signal","evidence":["r"],"blocks":[{"id":"signal","kind":"bars","source":"measurements.csv","key_column":"sample","value_column":"response","unit_column":"unit","unit":"mV","evidence":["r"],"rows":[{"key":"reference","label":"Reference","evidence":["r"]},{"key":"revised","label":"Revised","evidence":["r"]}]}]},
+    {"id":"conclusion","role":"conclusion","title":"Larger recorded response","evidence":["c"],"blocks":[{"id":"claim","kind":"text","text":"The revised sample had a larger response under the stated condition.","evidence":["c"]}]}
+  ]
+}
+```
+
+Run the export commands with local example paths. The SVG shows four editable sections. The two bars encode 12 mV and 18 mV from rows 2 and 3, with a shared zero position. The JSON map records which source fields support the marks. A one-label revision can be checked using the SVG diff command and the actual previews.
