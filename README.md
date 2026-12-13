@@ -1,10 +1,7 @@
 # Creating Editable Graphical Abstracts
 
-This Agentic Science Playground Skill builds one-page editable graphical abstracts. It preserves the link between source evidence, visual panels and measurement marks, and exports PNG and PDF inspection copies.
+Compose editable abstracts at physical print size.
 
-- [Skill instructions](SKILL.md) describe the workflow from the work order to the final figure and audit.
-- [Graphical abstract workbench](references/abstract.md) documents the interface, dependencies and a synthetic measurement example.
-- `scripts/abstract.py` composes evidence-linked abstract panels, data-backed bars and compatible inline vector graphics.
-- `scripts/figure_io.py` renders edited SVGs and identifies changes to the original editable objects.
-
-This is the public entry for challenge `graphical-abstract-7030fff2`.
+- [Use the Skill](SKILL.md)
+- [Workbench](references/workbench.md)
+- [Previous scored version](https://github.com/xuanyuanhu00-crypto/bohrium-creating-editable-graphical-abstracts/tree/c866b8a6418fd6886199657c2f2e658de836b7bc)

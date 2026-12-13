@@ -2,6 +2,22 @@
 
 ## Runtime and outputs
 
+### Fixed publication size
+
+Add the following object to a working specification when the figure must fit this physical box. Set these values from the work order or the agreed acceptance check.
+
+```json
+"publication": {
+  "width_mm": 85,
+  "height_mm": 50.0892857143,
+  "min_text_pt": 6
+}
+```
+
+Run the same compose command. In publication mode the SVG viewBox uses points. The workbench tries paired question and method panels at measured widths, then a single-column stack. The result and conclusion each receive the full row. Row heights come from the undropped content. You can set `size_pt` for native body text and `height_pt` for a vector-only inline asset. The structure handles type size before geometry. Preview at the requested physical width and check fonts, glyph bounds and apparent weight independently after rendering. The measurement map carries the candidate, physical budget and actual row placements. The sample's 6 pt floor applies to that test only.
+
+The publication renderer accepts inline vector artwork with native editable labels supplied as separate text blocks. Imported SVG text can inherit scale through its own transforms, so it triggers a named partial result. If a complete figure cannot fit, the command writes a partial map with attempted layouts, required height where computable, and affected sections or blocks. The SVG destination is untouched. Keep the original, record the missing constraint in the required case result and use separate output names when trying a revised size. Keep supported scientific content available in the source map.
+
 The single-page compiler requires Python 3.9+ and uses the standard library. Use installed Inkscape 1.x, `rsvg-convert` 2.x, or CairoSVG 2.7+ for SVG-to-PNG/PDF rendering. CairoSVG also needs system Cairo. Poppler can inspect PDF page size and fonts and produce a separate visual preview. Select an installed typeface with all required glyphs and test the actual export at the intended publication size.
 
 ```sh
