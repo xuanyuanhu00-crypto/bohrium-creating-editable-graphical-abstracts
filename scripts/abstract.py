@@ -19,6 +19,7 @@ ET.register_namespace('inkscape', INK[1:-1])
 ET.register_namespace('xlink', 'http://www.w3.org/1999/xlink')
 ROLES = {'question': 'Research question', 'method': 'Method', 'result': 'Core result', 'conclusion': 'Conclusion'}
 INK_COLOR, TEXT_COLOR, ACCENT = '#19303D', '#3A5260', '#1B7273'
+PUBLICATION_SPACING = {False: (5.0, 2.6), True: (3.7, 1.65)}
 
 
 class LayoutError(ValueError):
@@ -291,9 +292,10 @@ class Page:
 
 
 class PublicationPage(Page):
-    def __init__(self, spec, directory, floor):
+    def __init__(self, spec, directory, floor, compact=False):
         super().__init__(spec, directory)
         self.floor = floor
+        self.compact = compact
 
     def sequence(self, group, spec, x, y, width):
         steps = spec['steps']
@@ -359,27 +361,31 @@ class PublicationPage(Page):
         fill = '#FFFFFF' if role == 'result' else '#EAF3F1' if role == 'conclusion' else '#F4F5F2'
         background = add(panel, 'rect', x=x, y=0, width=width, height=0, rx=2.5, fill=fill,
                          stroke='#D8E1DC' if role == 'result' else 'none', stroke_width=0.45)
-        left, content_width = x + 4.5, width - 9
-        size = max(7.6 if role == 'result' else 7.2, self.floor)
-        y = 1.8 + text_box(panel, spec['title'], left, 1.8, content_width / 1.12, size, fill=INK_COLOR, bold=True) + 0.45
+        horizontal_padding, top_padding, bottom_padding, block_gap = (
+            (3.1, 0.9, 0.8, 1.1) if self.compact else (4.5, 1.8, 1.35, 2.4))
+        left, content_width = x + horizontal_padding, width - 2 * horizontal_padding
+        heading = (6.7 if role == 'result' else 6.4) if self.compact else (7.6 if role == 'result' else 7.2)
+        size = max(heading, self.floor)
+        y = top_padding + text_box(panel, spec['title'], left, top_padding, content_width / 1.12,
+                                  size, fill=INK_COLOR, bold=True) + 0.45
         self.objects[spec['id']].update(role=role, title=spec['title'])
         if not spec['blocks']:
             raise ValueError(f'{spec["id"]}: provide at least one content block')
         for index, block in enumerate(spec['blocks']):
             if index:
-                y += 2.4
+                y += block_gap
             try:
                 y += self.block(panel, block, left, y, content_width)
             except LayoutError as error:
                 raise LayoutError(f'{block["id"]}: {error}') from error
-        return panel, background, y + 1.35
+        return panel, background, y + bottom_padding
 
 
-def publication_layout(spec, directory, rows, target, first_fraction=0.5):
+def publication_layout(spec, directory, rows, target, first_fraction=0.5, compact=False):
     width, height, floor = target['width_pt'], target['height_pt'], target['min_text_pt']
     font = spec.get('font', 'DejaVu Sans, sans-serif')
-    margin, gap = 5.0, 2.6
-    page = PublicationPage(spec, directory, floor)
+    margin, gap = PUBLICATION_SPACING[compact]
+    page = PublicationPage(spec, directory, floor, compact)
     svg = ET.Element(SVG + 'svg', {'viewBox': f'0 0 {width:.12g} {height:.12g}',
         'width': f'{target["width_mm"]:.12g}mm', 'height': f'{target["height_mm"]:.12g}mm', 'font-family': font})
     add(svg, 'title', spec['title'])
@@ -390,15 +396,15 @@ def publication_layout(spec, directory, rows, target, first_fraction=0.5):
     header = add(svg, 'g', id='figure-header')
     header.attrib.update({INK + 'groupmode': 'layer', INK + 'label': 'Canvas and heading'})
     add(header, 'rect', x=0, y=0, width=width, height=height, fill='#F4F5F2')
-    y = 3.5
+    y = 2.7 if compact else 3.5
     try:
         y += text_box(header, spec['title'], margin + 1, y, width - 2 * (margin + 1),
-                      max(10.1, floor), fill=INK_COLOR, bold=True)
+                      max(8.9 if compact else 10.1, floor), fill=INK_COLOR, bold=True)
         if spec.get('subtitle'):
             y += text_box(header, spec['subtitle'], margin + 1, y, width - 2 * (margin + 1), floor)
     except LayoutError as error:
         raise LayoutError(f'heading: {error}') from error
-    y += 2.1
+    y += 1.3 if compact else 2.1
     recorded_rows = []
     for row in rows:
         available = width - margin * 2 - gap * (len(row) - 1)
@@ -439,14 +445,18 @@ def compose_publication(spec, directory, sections, gaps):
     candidates.append(('single-stack', solo, 1.0))
     failures = []
     ids = [item['id'] for item in sections]
-    for name, rows, fraction in candidates:
+    attempts = ((name, rows, fraction, compact) for compact in (False, True)
+                for name, rows, fraction in candidates)
+    for name, rows, fraction, compact in attempts:
+        name = f'compact-{name}' if compact else name
         try:
-            svg, page, placements, required = publication_layout(spec, directory, rows, target, fraction)
+            svg, page, placements, required = publication_layout(spec, directory, rows, target, fraction, compact)
         except LayoutError as error:
             failures.append({'layout': name, 'reason': str(error)})
             continue
         if required > target['height_pt']:
-            clipped = [section for row in placements if row['y_pt'] + row['height_pt'] > target['height_pt'] - 5
+            bottom = target['height_pt'] - PUBLICATION_SPACING[compact][0]
+            clipped = [section for row in placements if row['y_pt'] + row['height_pt'] > bottom
                        for section in row['sections']]
             failures.append({'layout': name, 'reason': 'height budget exceeded',
                              'required_height_mm': required * 25.4 / 72, 'outside_budget': clipped})
