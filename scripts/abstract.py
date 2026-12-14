@@ -143,7 +143,7 @@ class Page:
         self.objects[spec['id']]['ordered_steps'] = [step['id'] for step in steps]
         return box_height
 
-    def bars(self, group, spec, x, y, width, *, text_pt=None):
+    def measurement_rows(self, spec, extra_fields=()):
         source = (self.directory / spec['source']).resolve()
         if source.suffix.lower() not in ('.csv', '.tsv'):
             raise ValueError(f'{spec["id"]}: provide a source CSV or TSV')
@@ -152,7 +152,7 @@ class Page:
         if not isinstance(unit, str) or not unit.strip():
             raise ValueError(f'{spec["id"]}: give a unit or identify the values as dimensionless')
         unit_field = spec.get('unit_column')
-        fields = {key_field, value_field} | ({unit_field} if unit_field else set())
+        fields = {key_field, value_field, *extra_fields} | ({unit_field} if unit_field else set())
         selected = {}
         header_line = spec.get('header_row', 1)
         if not isinstance(header_line, int) or header_line < 1:
@@ -185,9 +185,16 @@ class Page:
                 raise ValueError(f'{spec["id"]}: units on source row {number} do not match {unit!r}')
             value = finite(row[value_field], f'{spec["id"]}, row {number}')
             rendered = format(value, spec['value_format']) if 'value_format' in spec else row[value_field].strip()
-            parsed.append((key, item, number, value, rendered))
+            parsed.append((key, item, number, value, rendered, row))
         if not parsed:
             raise ValueError(f'{spec["id"]}: select at least one measurement')
+        return source, parsed
+
+    def bars(self, group, spec, x, y, width, *, text_pt=None):
+        source, parsed = self.measurement_rows(spec)
+        unit = spec['unit']
+        key_field, value_field = spec['key_column'], spec['value_column']
+        unit_field = spec.get('unit_column')
         values = [item[3] for item in parsed]
         low, high = min(0, *values), max(0, *values)
         scale_range = high - low if high != low else 1
@@ -215,7 +222,7 @@ class Page:
         else:
             axis_start, axis_end, axis_stroke = top - radius, top + step * (len(parsed) - 1) + radius * 2, 0.55
         add(group, 'line', x1=x0, x2=x0, y1=axis_start, y2=axis_end, stroke='#A8BAC0', stroke_width=axis_stroke)
-        for index, (key, item, number, value, notation) in enumerate(parsed):
+        for index, (key, item, number, value, notation, _) in enumerate(parsed):
             name = item.get('id') or spec['id'] + '-value-' + hashlib.sha256(key.encode()).hexdigest()[:16]
             item = {**item, 'id': name}
             part = self.group(group, item, 'source_value')
@@ -230,6 +237,104 @@ class Page:
         self.objects[spec['id']].update(source=str(source), sha256=sha256, key_field=key_field, unit_field=unit_field,
                                         unit=unit, baseline=0, scale='linear', value_domain=[low, high])
         return top_gap + step * len(parsed)
+
+    def intervals(self, group, spec, x, y, width, *, text_pt=None):
+        key_field, value_field = spec['key_column'], spec['value_column']
+        lower_field, upper_field = spec['lower_column'], spec['upper_column']
+        kind_field = spec.get('interval_column')
+        columns = [key_field, value_field, lower_field, upper_field]
+        if len(set(columns)) != len(columns):
+            raise ValueError(f'{spec["id"]}: use distinct keys, estimates and interval bounds')
+        label = spec['interval_label']
+        estimate = spec.get('estimate_label', 'Estimate')
+        if any(not isinstance(text, str) or not text.strip() for text in (label, estimate)):
+            raise ValueError(f'{spec["id"]}: state what the estimate and reported bounds represent')
+        label, estimate = label.strip(), estimate.strip()
+        source, parsed = self.measurement_rows(spec, [lower_field, upper_field] + ([kind_field] if kind_field else []))
+        unit = spec['unit']
+        intervals = []
+        for key, item, number, value, notation, row in parsed:
+            context = f'{spec["id"]}, row {number}'
+            bottom = finite(row[lower_field], context + ' lower bound')
+            top = finite(row[upper_field], context + ' upper bound')
+            if not bottom <= value <= top:
+                raise ValueError(f'{context}: bounds must bracket the plotted estimate')
+            if kind_field and row.get(kind_field, '').strip() != label:
+                raise ValueError(f'{context}: interval type does not match {label!r}')
+            intervals.append((key, item, number, value, notation, bottom, top, row))
+        low = min(item[5] for item in intervals)
+        high = max(item[6] for item in intervals)
+        if 'axis_ticks' in spec:
+            if not isinstance(spec['axis_ticks'], list):
+                raise ValueError(f'{spec["id"]}: axis_ticks must be a list of numbers')
+            ticks = [finite(tick, 'interval axis tick') for tick in spec['axis_ticks']]
+            if len(ticks) < 2 or any(b <= a for a, b in zip(ticks, ticks[1:])) or ticks[0] > low or ticks[-1] < high:
+                raise ValueError(f'{spec["id"]}: increasing axis ticks must cover every reported bound')
+        else:
+            if low == high:
+                raise ValueError(f'{spec["id"]}: supply axis_ticks spanning the degenerate interval')
+            ticks = [low, high]
+            if low < 0 < high:
+                ticks.insert(1, 0)
+        low, high = ticks[0], ticks[-1]
+        span = finite(high - low, 'interval scale range', positive=True)
+
+        size = 17 if text_pt is None else text_pt
+        words = [f'{notation} [{row[lower_field].strip()}, {row[upper_field].strip()}]'
+                 for _, _, _, _, notation, _, _, row in intervals]
+        label_margin = max(width_of(item[1]['label'], size) for item in intervals) + 1.3 * size
+        value_margin = max(width_of(text, size) for text in words) + 1.3 * size
+        left, right = x + label_margin, x + width - value_margin
+        if right - left < size * 5:
+            raise LayoutError(f'{spec["id"]}: group and range labels leave too little room for the interval scale')
+        axis = [format(tick, '.6g') for tick in ticks]
+        if len(set(axis)) != len(axis):
+            axis = [str(tick) for tick in ticks]
+
+        def position(value):
+            return left + (right - left) * (value - low) / span
+
+        tick_limits = [(position(tick) - width_of(text, size) / 2, position(tick) + width_of(text, size) / 2)
+                       for tick, text in zip(ticks, axis)]
+        if ('axis_ticks' not in spec and len(ticks) == 3 and
+                any(prev[1] + size * .35 > nxt[0] for prev, nxt in zip(tick_limits, tick_limits[1:]))):
+            ticks.pop(1)
+            axis.pop(1)
+            tick_limits.pop(1)
+        if (tick_limits[0][0] < x or tick_limits[-1][1] > x + width or
+                any(prev[1] + size * .35 > nxt[0] for prev, nxt in zip(tick_limits, tick_limits[1:]))):
+            raise LayoutError(f'{spec["id"]}: axis labels are too dense; adjust the axis ticks or panel width')
+        legend = f'Point: {estimate} · Whiskers: {label} · {unit}'
+        top = y + text_box(group, legend, x, y, width, size) + size * .30
+        step, radius, cap = size * 1.42, size * .24, size * .26
+        bottom = top + step * len(intervals)
+        if low < 0 < high and 0 in ticks:
+            add(group, 'line', x1=position(0), x2=position(0), y1=top, y2=bottom,
+                stroke='#869DA5', stroke_width=size * .08, stroke_dasharray=f'{size * .45:g} {size * .25:g}')
+        add(group, 'line', x1=left, x2=right, y1=bottom, y2=bottom, stroke=TEXT_COLOR, stroke_width=size * .08)
+        for tick, text in zip(ticks, axis):
+            tx = position(tick)
+            add(group, 'line', x1=tx, x2=tx, y1=bottom, y2=bottom + size * .25, stroke=TEXT_COLOR, stroke_width=size * .08)
+            line_text(group, text, tx, bottom + size * 1.30, size, fill=TEXT_COLOR, text_anchor='middle')
+        for index, (key, item, number, value, notation, lower, upper, _) in enumerate(intervals):
+            name = item.get('id') or spec['id'] + '-value-' + hashlib.sha256(key.encode()).hexdigest()[:16]
+            part = self.group(group, {**item, 'id': name}, 'source_interval')
+            cy = top + step * (index + .5)
+            start, point, end = map(position, (lower, value, upper))
+            line_text(part, item['label'], x, cy + size * .31, size, fill=INK_COLOR)
+            add(part, 'path', d=f'M {start:.10g} {cy:.10g} H {end:.10g} M {start:.10g} {cy-cap:.10g} V {cy+cap:.10g} '
+                f'M {end:.10g} {cy-cap:.10g} V {cy+cap:.10g}', fill='none', stroke=INK_COLOR, stroke_width=size * .12)
+            add(part, 'circle', cx=point, cy=cy, r=radius, fill=ACCENT, stroke='#FFFFFF', stroke_width=size * .07)
+            line_text(part, words[index], x + width, cy + size * .31, size, fill=INK_COLOR, text_anchor='end')
+            self.objects[name].update(source_row=number, source_key=key, value_field=value_field, unit=unit,
+                                      value=value, displayed_value=notation, bounds=[lower, upper],
+                                      interval_label=label, visual_x=[start, point, end])
+        self.objects[spec['id']].update(source=str(source), sha256=sha(source), key_field=key_field,
+                                        value_field=value_field, lower_field=lower_field, upper_field=upper_field,
+                                        unit=unit, unit_field=spec.get('unit_column'), interval_field=kind_field,
+                                        interval_label=label, estimate_label=estimate, scale='linear',
+                                        value_domain=[low, high], axis_ticks=ticks)
+        return bottom - y + size * 1.55
 
     def embedded_svg(self, group, spec, x, y, width):
         source = (self.directory / spec['source']).resolve()
@@ -285,6 +390,8 @@ class Page:
             return self.sequence(group, spec, x, y, width)
         if mode == 'bars':
             return self.bars(group, spec, x, y, width)
+        if mode == 'intervals':
+            return self.intervals(group, spec, x, y, width)
         if mode == 'svg':
             return self.embedded_svg(group, spec, x, y, width)
         raise ValueError(f'unsupported abstract block kind {mode!r}')
@@ -333,7 +440,7 @@ class PublicationPage(Page):
 
     def block(self, parent, spec, x, y, width):
         mode = spec['kind']
-        if mode not in ('text', 'bars', 'svg'):
+        if mode not in ('text', 'bars', 'intervals', 'svg'):
             return super().block(parent, spec, x, y, width)
         group = self.group(parent, spec, mode)
         if mode == 'text':
@@ -342,6 +449,8 @@ class PublicationPage(Page):
             return text_box(group, spec['text'], x, y, width, max(size, self.floor))
         if mode == 'bars':
             return self.bars(group, spec, x, y, width, text_pt=self.floor)
+        if mode == 'intervals':
+            return self.intervals(group, spec, x, y, width, text_pt=self.floor)
         # Imported text can inherit styles and be transformed. Require native labels
         # to certify a point floor without guessing effective sizes.
         asset = {key: value for key, value in spec.items() if key != 'height'}
