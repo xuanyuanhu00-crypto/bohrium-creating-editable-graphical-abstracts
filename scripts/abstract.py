@@ -143,7 +143,7 @@ class Page:
         self.objects[spec['id']]['ordered_steps'] = [step['id'] for step in steps]
         return box_height
 
-    def bars(self, group, spec, x, y, width, *, text_pt=None):
+    def measurement_rows(self, spec, extra_fields=()):
         source = (self.directory / spec['source']).resolve()
         if source.suffix.lower() not in ('.csv', '.tsv'):
             raise ValueError(f'{spec["id"]}: provide a source CSV or TSV')
@@ -152,7 +152,7 @@ class Page:
         if not isinstance(unit, str) or not unit.strip():
             raise ValueError(f'{spec["id"]}: give a unit or identify the values as dimensionless')
         unit_field = spec.get('unit_column')
-        fields = {key_field, value_field} | ({unit_field} if unit_field else set())
+        fields = {key_field, value_field, *extra_fields} | ({unit_field} if unit_field else set())
         selected = {}
         header_line = spec.get('header_row', 1)
         if not isinstance(header_line, int) or header_line < 1:
@@ -175,20 +175,50 @@ class Page:
                 row_number = header_line + reader.line_num
         parsed = []
         keys = set()
+        missing = spec.get('missing_values', [])
+        if not isinstance(missing, list) or any(not isinstance(v, str) for v in missing):
+            raise ValueError('missing_values must list source tokens')
+        missing = {v.strip() for v in missing}
+        for token in missing:
+            try:
+                number = float(token)
+            except ValueError:
+                continue
+            if math.isfinite(number):
+                raise ValueError('a measured number cannot be a missing token')
         for item in spec['rows']:
             key = str(item['key']).strip()
             if key not in selected or key in keys:
                 raise ValueError(f'{spec["id"]}: missing or repeated selected measurement key {key!r}')
             keys.add(key)
             number, row = selected[key]
+            if value_field in row and row[value_field].strip() in missing:
+                if unit_field and (row.get(unit_field) or '').strip() not in ('', unit):
+                    raise ValueError(f'{spec["id"]}: units on unmeasured source row {number} conflict')
+                if extra_fields:
+                    raise ValueError('intervals need a measured estimate. Report a missing estimate separately')
+                parsed.append((key, item, number, None, spec.get('missing_label', 'NA'), row))
+                if not isinstance(parsed[-1][4], str) or not parsed[-1][4].strip():
+                    raise ValueError('provide a visible missing_label')
+                self.warnings.append(f'{spec["id"]}: missing observation on source row {number}, no bar drawn')
+                continue
             if unit_field and (row.get(unit_field) or '').strip() != unit:
                 raise ValueError(f'{spec["id"]}: units on source row {number} do not match {unit!r}')
             value = finite(row[value_field], f'{spec["id"]}, row {number}')
             rendered = format(value, spec['value_format']) if 'value_format' in spec else row[value_field].strip()
-            parsed.append((key, item, number, value, rendered))
+            parsed.append((key, item, number, value, rendered, row))
         if not parsed:
             raise ValueError(f'{spec["id"]}: select at least one measurement')
-        values = [item[3] for item in parsed]
+        return source, parsed
+
+    def bars(self, group, spec, x, y, width, *, text_pt=None):
+        source, parsed = self.measurement_rows(spec)
+        unit = spec['unit']
+        key_field, value_field = spec['key_column'], spec['value_column']
+        unit_field = spec.get('unit_column')
+        values = [item[3] for item in parsed if item[3] is not None]
+        if not values:
+            raise ValueError('no measured observations for the bar scale')
         low, high = min(0, *values), max(0, *values)
         scale_range = high - low if high != low else 1
         if text_pt is None:
@@ -200,7 +230,7 @@ class Page:
             label_gap, value_gap = text_pt, text_pt
             step, top_gap, radius, descent = text_pt * 1.30, text_pt * 0.31, text_pt * 0.36, text_pt * 0.33
             min_bar_width = text_pt * 5
-            display_values = [f'{item[4]} {unit}' for item in parsed]
+            display_values = [f'{item[4]} {unit}' if item[3] is not None else item[4] for item in parsed]
         label_width = max(width_of(item[1]['label'], label_size) for item in parsed) + label_gap
         value_width = max(width_of(label, label_size) for label in display_values) + value_gap
         bar_width = width - label_width - value_width
@@ -215,13 +245,18 @@ class Page:
         else:
             axis_start, axis_end, axis_stroke = top - radius, top + step * (len(parsed) - 1) + radius * 2, 0.55
         add(group, 'line', x1=x0, x2=x0, y1=axis_start, y2=axis_end, stroke='#A8BAC0', stroke_width=axis_stroke)
-        for index, (key, item, number, value, notation) in enumerate(parsed):
+        for index, (key, item, number, value, notation, _) in enumerate(parsed):
             name = item.get('id') or spec['id'] + '-value-' + hashlib.sha256(key.encode()).hexdigest()[:16]
             item = {**item, 'id': name}
             part = self.group(group, item, 'source_value')
             cy = top + step * index + radius
-            length = bar_width * abs(value) / scale_range
             line_text(part, item['label'], x, cy + descent, label_size, fill=INK_COLOR)
+            if value is None:
+                line_text(part, notation, x + width, cy + descent, label_size, fill=TEXT_COLOR, text_anchor='end')
+                self.objects[name].update(source_row=number, source_key=key, value_field=value_field, unit=unit,
+                                          value=None, displayed_value=notation, status='missing', length=None)
+                continue
+            length = bar_width * abs(value) / scale_range
             add(part, 'rect', x=x0 if value >= 0 else x0 - length, y=cy - radius,
                 width=length, height=radius * 2, fill=ACCENT if value >= 0 else '#985136')
             line_text(part, display_values[index], x + width, cy + descent, label_size, fill=INK_COLOR, text_anchor='end')
@@ -230,6 +265,122 @@ class Page:
         self.objects[spec['id']].update(source=str(source), sha256=sha256, key_field=key_field, unit_field=unit_field,
                                         unit=unit, baseline=0, scale='linear', value_domain=[low, high])
         return top_gap + step * len(parsed)
+
+    def intervals(self, group, spec, x, y, width, *, text_pt=None):
+        key_field, value_field = spec['key_column'], spec['value_column']
+        lower_field, upper_field = spec['lower_column'], spec['upper_column']
+        kind_field = spec.get('interval_column')
+        columns = [key_field, value_field, lower_field, upper_field]
+        if len(set(columns)) != len(columns):
+            raise ValueError(f'{spec["id"]}: use distinct keys, estimates and interval bounds')
+        label = spec['interval_label']
+        estimate = spec.get('estimate_label', 'Estimate')
+        if any(not isinstance(text, str) or not text.strip() for text in (label, estimate)):
+            raise ValueError(f'{spec["id"]}: state what the estimate and reported bounds represent')
+        label, estimate = label.strip(), estimate.strip()
+        source, parsed = self.measurement_rows(spec, [lower_field, upper_field] + ([kind_field] if kind_field else []))
+        unit = spec['unit']
+        intervals = []
+        incomplete_rows = []
+        for key, item, number, value, notation, row in parsed:
+            context = f'{spec["id"]}, row {number}'
+            raw_lower, raw_upper = row[lower_field].strip(), row[upper_field].strip()
+            bottom = finite(raw_lower, context + ' lower bound') if raw_lower else None
+            top = finite(raw_upper, context + ' upper bound') if raw_upper else None
+            if (bottom is not None and bottom > value) or (top is not None and top < value):
+                raise ValueError(f'{context}: bounds must bracket the plotted estimate')
+            if kind_field:
+                kind = row[kind_field].strip()
+                if kind != label and (kind or bottom is not None or top is not None):
+                    raise ValueError(f'{context}: interval type does not match {label!r}')
+            missing = [field for field, raw in ((lower_field, raw_lower), (upper_field, raw_upper)) if not raw]
+            if missing:
+                incomplete_rows.append({'source_row': number, 'source_key': key, 'missing_fields': missing})
+                self.warnings.append(f'{context}: unreported bound fields {", ".join(missing)}')
+            intervals.append((key, item, number, value, notation, bottom, top, row))
+        low = min(lower if lower is not None else value for _, _, _, value, _, lower, _, _ in intervals)
+        high = max(upper if upper is not None else value for _, _, _, value, _, _, upper, _ in intervals)
+        if 'axis_ticks' in spec:
+            if not isinstance(spec['axis_ticks'], list):
+                raise ValueError(f'{spec["id"]}: axis_ticks must be a list of numbers')
+            ticks = [finite(tick, 'interval axis tick') for tick in spec['axis_ticks']]
+            if len(ticks) < 2 or any(b <= a for a, b in zip(ticks, ticks[1:])) or ticks[0] > low or ticks[-1] < high:
+                raise ValueError(f'{spec["id"]}: increasing axis ticks must cover every estimate and reported bound')
+        else:
+            if low == high:
+                raise ValueError(f'{spec["id"]}: supply axis_ticks spanning the degenerate interval')
+            ticks = [low, high]
+            if low < 0 < high:
+                ticks.insert(1, 0)
+        low, high = ticks[0], ticks[-1]
+        span = finite(high - low, 'interval scale range', positive=True)
+
+        size = 17 if text_pt is None else text_pt
+        words = [f'{notation} [{row[lower_field].strip() or "NA"}, {row[upper_field].strip() or "NA"}]'
+                 for _, _, _, _, notation, _, _, row in intervals]
+        label_margin = max(width_of(item[1]['label'], size) for item in intervals) + 1.3 * size
+        value_margin = max(width_of(text, size) for text in words) + 1.3 * size
+        left, right = x + label_margin, x + width - value_margin
+        if right - left < size * 5:
+            raise LayoutError(f'{spec["id"]}: group and range labels leave too little room for the interval scale')
+        axis = [format(tick, '.6g') for tick in ticks]
+        if len(set(axis)) != len(axis):
+            axis = [str(tick) for tick in ticks]
+
+        def position(value):
+            return left + (right - left) * (value - low) / span
+
+        tick_limits = [(position(tick) - width_of(text, size) / 2, position(tick) + width_of(text, size) / 2)
+                       for tick, text in zip(ticks, axis)]
+        if ('axis_ticks' not in spec and len(ticks) == 3 and
+                any(prev[1] + size * .35 > nxt[0] for prev, nxt in zip(tick_limits, tick_limits[1:]))):
+            ticks.pop(1)
+            axis.pop(1)
+            tick_limits.pop(1)
+        if (tick_limits[0][0] < x or tick_limits[-1][1] > x + width or
+                any(prev[1] + size * .35 > nxt[0] for prev, nxt in zip(tick_limits, tick_limits[1:]))):
+            raise LayoutError(f'{spec["id"]}: axis labels are too dense; adjust the axis ticks or panel width')
+        legend = f'Point: {estimate} · Whiskers: {label} · {unit}'
+        if incomplete_rows:
+            legend += ' · NA: unreported limit'
+        top = y + text_box(group, legend, x, y, width, size) + size * .30
+        step, radius, cap = size * 1.42, size * .24, size * .26
+        bottom = top + step * len(intervals)
+        if low < 0 < high and 0 in ticks:
+            add(group, 'line', x1=position(0), x2=position(0), y1=top, y2=bottom,
+                stroke='#869DA5', stroke_width=size * .08, stroke_dasharray=f'{size * .45:g} {size * .25:g}')
+        add(group, 'line', x1=left, x2=right, y1=bottom, y2=bottom, stroke=TEXT_COLOR, stroke_width=size * .08)
+        for tick, text in zip(ticks, axis):
+            tx = position(tick)
+            add(group, 'line', x1=tx, x2=tx, y1=bottom, y2=bottom + size * .25, stroke=TEXT_COLOR, stroke_width=size * .08)
+            line_text(group, text, tx, bottom + size * 1.30, size, fill=TEXT_COLOR, text_anchor='middle')
+        for index, (key, item, number, value, notation, lower, upper, _) in enumerate(intervals):
+            name = item.get('id') or spec['id'] + '-value-' + hashlib.sha256(key.encode()).hexdigest()[:16]
+            part = self.group(group, {**item, 'id': name}, 'source_interval')
+            cy = top + step * (index + .5)
+            point = position(value)
+            start = position(lower) if lower is not None else None
+            end = position(upper) if upper is not None else None
+            line_text(part, item['label'], x, cy + size * .31, size, fill=INK_COLOR)
+            if start is not None or end is not None:
+                left_edge = point if start is None else start
+                right_edge = point if end is None else end
+                path = [f'M {left_edge:.10g} {cy:.10g} H {right_edge:.10g}']
+                path.extend(f'M {bound:.10g} {cy-cap:.10g} V {cy+cap:.10g}' for bound in (start, end) if bound is not None)
+                add(part, 'path', d=' '.join(path), fill='none', stroke=INK_COLOR, stroke_width=size * .12)
+            add(part, 'circle', cx=point, cy=cy, r=radius, fill=ACCENT, stroke='#FFFFFF', stroke_width=size * .07)
+            line_text(part, words[index], x + width, cy + size * .31, size, fill=INK_COLOR, text_anchor='end')
+            self.objects[name].update(source_row=number, source_key=key, value_field=value_field, unit=unit,
+                                      value=value, displayed_value=notation, bounds=[lower, upper],
+                                      interval_label=label, visual_x=[start, point, end])
+        self.objects[spec['id']].update(source=str(source), sha256=sha(source), key_field=key_field,
+                                        value_field=value_field, lower_field=lower_field, upper_field=upper_field,
+                                        unit=unit, unit_field=spec.get('unit_column'), interval_field=kind_field,
+                                        interval_label=label, estimate_label=estimate, scale='linear',
+                                        value_domain=[low, high], axis_ticks=ticks)
+        if incomplete_rows:
+            self.objects[spec['id']]['incomplete_rows'] = incomplete_rows
+        return bottom - y + size * 1.55
 
     def embedded_svg(self, group, spec, x, y, width):
         source = (self.directory / spec['source']).resolve()
@@ -285,6 +436,8 @@ class Page:
             return self.sequence(group, spec, x, y, width)
         if mode == 'bars':
             return self.bars(group, spec, x, y, width)
+        if mode == 'intervals':
+            return self.intervals(group, spec, x, y, width)
         if mode == 'svg':
             return self.embedded_svg(group, spec, x, y, width)
         raise ValueError(f'unsupported abstract block kind {mode!r}')
@@ -333,7 +486,7 @@ class PublicationPage(Page):
 
     def block(self, parent, spec, x, y, width):
         mode = spec['kind']
-        if mode not in ('text', 'bars', 'svg'):
+        if mode not in ('text', 'bars', 'intervals', 'svg'):
             return super().block(parent, spec, x, y, width)
         group = self.group(parent, spec, mode)
         if mode == 'text':
@@ -342,6 +495,8 @@ class PublicationPage(Page):
             return text_box(group, spec['text'], x, y, width, max(size, self.floor))
         if mode == 'bars':
             return self.bars(group, spec, x, y, width, text_pt=self.floor)
+        if mode == 'intervals':
+            return self.intervals(group, spec, x, y, width, text_pt=self.floor)
         # Imported text can inherit styles and be transformed. Require native labels
         # to certify a point floor without guessing effective sizes.
         asset = {key: value for key, value in spec.items() if key != 'height'}
@@ -531,6 +686,8 @@ def compose(spec, directory):
             raise ValueError(f'{spec_panel["id"]}: content exceeds its panel; shorten labels or expand the canvas')
     audit = {'version': '1.0.0', 'reading_order': [panel['id'] for panel in sections], 'missing_roles': gaps,
              'evidence': page.evidence, 'objects': page.objects, 'warnings': page.warnings}
+    if any(item.get('incomplete_rows') for item in page.objects.values()):
+        audit['status'] = 'partial'
     if fit_rows:
         free_height = row_space - sum(required_heights)
         if free_height < 0:
