@@ -175,12 +175,31 @@ class Page:
                 row_number = header_line + reader.line_num
         parsed = []
         keys = set()
+        missing = spec.get('missing_values', [])
+        if not isinstance(missing, list) or any(not isinstance(v, str) for v in missing):
+            raise ValueError('missing_values must list source tokens')
+        missing = {v.strip() for v in missing}
+        for token in missing:
+            try:
+                number = float(token)
+            except ValueError:
+                continue
+            if math.isfinite(number):
+                raise ValueError('a measured number cannot be a missing token')
         for item in spec['rows']:
             key = str(item['key']).strip()
             if key not in selected or key in keys:
                 raise ValueError(f'{spec["id"]}: missing or repeated selected measurement key {key!r}')
             keys.add(key)
             number, row = selected[key]
+            if value_field in row and row[value_field].strip() in missing:
+                if unit_field and (row.get(unit_field) or '').strip() not in ('', unit):
+                    raise ValueError(f'{spec["id"]}: units on unmeasured source row {number} conflict')
+                parsed.append((key, item, number, None, spec.get('missing_label', 'NA')))
+                if not isinstance(parsed[-1][4], str) or not parsed[-1][4].strip():
+                    raise ValueError('provide a visible missing_label')
+                self.warnings.append(f'{spec["id"]}: missing observation on source row {number}, no bar drawn')
+                continue
             if unit_field and (row.get(unit_field) or '').strip() != unit:
                 raise ValueError(f'{spec["id"]}: units on source row {number} do not match {unit!r}')
             value = finite(row[value_field], f'{spec["id"]}, row {number}')
@@ -188,7 +207,9 @@ class Page:
             parsed.append((key, item, number, value, rendered))
         if not parsed:
             raise ValueError(f'{spec["id"]}: select at least one measurement')
-        values = [item[3] for item in parsed]
+        values = [item[3] for item in parsed if item[3] is not None]
+        if not values:
+            raise ValueError('no measured observations for the bar scale')
         low, high = min(0, *values), max(0, *values)
         scale_range = high - low if high != low else 1
         if text_pt is None:
@@ -200,7 +221,7 @@ class Page:
             label_gap, value_gap = text_pt, text_pt
             step, top_gap, radius, descent = text_pt * 1.30, text_pt * 0.31, text_pt * 0.36, text_pt * 0.33
             min_bar_width = text_pt * 5
-            display_values = [f'{item[4]} {unit}' for item in parsed]
+            display_values = [f'{item[4]} {unit}' if item[3] is not None else item[4] for item in parsed]
         label_width = max(width_of(item[1]['label'], label_size) for item in parsed) + label_gap
         value_width = max(width_of(label, label_size) for label in display_values) + value_gap
         bar_width = width - label_width - value_width
@@ -220,8 +241,13 @@ class Page:
             item = {**item, 'id': name}
             part = self.group(group, item, 'source_value')
             cy = top + step * index + radius
-            length = bar_width * abs(value) / scale_range
             line_text(part, item['label'], x, cy + descent, label_size, fill=INK_COLOR)
+            if value is None:
+                line_text(part, notation, x + width, cy + descent, label_size, fill=TEXT_COLOR, text_anchor='end')
+                self.objects[name].update(source_row=number, source_key=key, value_field=value_field, unit=unit,
+                                          value=None, displayed_value=notation, status='missing', length=None)
+                continue
+            length = bar_width * abs(value) / scale_range
             add(part, 'rect', x=x0 if value >= 0 else x0 - length, y=cy - radius,
                 width=length, height=radius * 2, fill=ACCENT if value >= 0 else '#985136')
             line_text(part, display_values[index], x + width, cy + descent, label_size, fill=INK_COLOR, text_anchor='end')

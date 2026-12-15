@@ -37,6 +37,10 @@ Each block has a stable `id`, `kind` and `evidence`. Supported kinds are:
 
 The evidence object maps IDs to `source`, `locator`, `statement` and optional `version` or `sha256`. Relative paths resolve from the spec. A source hash establishes a file version; a row or panel locator and actual source review establish what the evidence supports. Use the `content-map.json` to audit visible claims, table-derived values and inline SVGs. A nested SVG block retains its own scientific labels and may carry its own finer-grained evidence map when the case calls for it.
 
+### Incomplete measurement tables
+
+If the source defines a missing-value convention, specify its exact nonnumeric tokens in a bars block, for example `"missing_values": ["NA", ""]` and optionally `"missing_label": "未测"`. The graphic keeps the category and prints the label without a bar. The source map stores a null observation and its original row. Genuine zeros remain numeric and retain units. Select at least one measured value for a quantitative scale. Check the caption against the measured subset.
+
 ## Minimal synthetic example
 
 This invented example is an interface test. Save the note as `study.txt` and the table as `measurements.csv`, adjacent to the example JSON.
